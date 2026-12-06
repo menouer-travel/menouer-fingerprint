@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    { "source": "/iclock/cdata", "destination": "/api/iclock" },
+    { "source": "/iclock/getrequest", "destination": "/api/iclock" },
+    { "source": "/iclock/devicecmd", "destination": "/api/iclock" },
+    { "source": "/iclock/:path*", "destination": "/api/iclock" }
+  ]
+}
