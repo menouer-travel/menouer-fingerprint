@@ -6,6 +6,12 @@
 //  - POST /iclock/cdata?table=ATTLOG → punch ingestion (unchanged)
 //  - GET  /iclock/getrequest  → ADMS command queue delivery (added 2026-12-08)
 //  - POST /iclock/devicecmd  → device command acknowledgements (added 2026-12-08)
+//  - POST /iclock/cdata?table=USERINFO → device user-list upload capture
+//        (added 2026-12-08: answers to DATA QUERY USERINFO commands; stored in
+//        activity_log channel="userinfo", axis="USERINFO-<SN>", party=<PIN>,
+//        result=<parsed name>, activity=<raw line> || <parsed JSON>)
+//  - POST /iclock/cdata?table=OPERLOG → raw operation-log capture
+//        (activity_log channel="operlog", axis="OPERLOG-<SN>")
 //
 // Command queue store (no dedicated table exists in Supabase): activity_log rows.
 //   Command row : axis="DEVCMD-<pin>", channel="devicecmd", result="pending",
@@ -82,6 +88,92 @@ function logRow(axis, party, result, activity) {
     next_step: null,
     created_by: null,
   };
+}
+
+// Same row shape as logRow but for the capture channels (userinfo / operlog).
+function captureRow(channel, axis, party, result, activity) {
+  const r = logRow(axis, party, result, activity);
+  r.channel = channel;
+  return r;
+}
+
+// Parse one USERINFO upload line. Firmwares send either key=value pairs
+// (tab-separated, sometimes space-separated) or the classic positional
+// tab format: PIN \t Name \t Pri \t Passwd \t Card \t Grp \t TZ.
+// Returns null when no numeric PIN can be found.
+function parseUserInfoLine(line) {
+  const raw = String(line || "").trim();
+  if (!raw) return null;
+  let body = raw.replace(/^(USERINFO|USER)\s+/i, "");
+  let pin = "", name = "", pri = "", card = "", grp = "", tz = "";
+  if (body.includes("=")) {
+    // key=value form: values run until the next "Key=" token.
+    const re = /([A-Za-z]+)=([^\t]*?)(?=\t*[A-Za-z]+=|\t+$|$)/g;
+    let m, found = false;
+    while ((m = re.exec(body)) !== null) {
+      found = true;
+      const k = m[1].toLowerCase();
+      const v = m[2].trim();
+      if (k === "pin") pin = v;
+      else if (k === "name") name = v;
+      else if (k === "pri") pri = v;
+      else if (k === "card") card = v;
+      else if (k === "grp") grp = v;
+      else if (k === "tz") tz = v;
+    }
+    if (!found) return null;
+  } else {
+    const parts = body.split("\t").map((s) => s.trim());
+    if (parts.length < 1) return null;
+    pin = parts[0] || "";
+    name = parts[1] || "";
+    pri = parts[2] || "";
+    card = parts[4] || "";
+    grp = parts[5] || "";
+    tz = parts[6] || "";
+  }
+  pin = String(pin || "").trim();
+  if (!/^\d+$/.test(pin)) return null;
+  return { raw: raw, pin: pin, name: name || "", pri: pri, card: card, grp: grp, tz: tz };
+}
+
+// Store a device's uploaded user list. Deduped per (PIN, name) per device so
+// repeat uploads of the same roster do not flood the log.
+async function handleUserInfo(sn, text) {
+  const axis = "USERINFO-" + sn;
+  const existing = new Set();
+  try {
+    const rows = await sbGet(
+      "/activity_log?select=party,result&channel=eq.userinfo&axis=eq." +
+        encodeURIComponent(axis) + "&limit=1000"
+    );
+    for (const r of rows) existing.add(String(r.party || "") + "|" + String(r.result || ""));
+  } catch (e) {}
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const p = parseUserInfoLine(line);
+    if (!p) continue;
+    const key = p.pin + "|" + p.name;
+    if (existing.has(key)) continue;
+    existing.add(key);
+    const parsed = { pin: p.pin, name: p.name, pri: p.pri, card: p.card, grp: p.grp, tz: p.tz };
+    await sbPost(
+      "activity_log",
+      captureRow("userinfo", axis, p.pin, p.name, p.raw + " || " + JSON.stringify(parsed))
+    );
+  }
+}
+
+// Raw OPERLOG capture (best-effort; first field kept as party for triage).
+async function handleOperLog(sn, text) {
+  const axis = "OPERLOG-" + sn;
+  let n = 0;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const raw = line.trim();
+    if (!raw) continue;
+    if (++n > 200) break;
+    const first = raw.split("\t")[0].trim();
+    await sbPost("activity_log", captureRow("operlog", axis, first, "", raw.slice(0, 900)));
+  }
 }
 
 // Fetch the whole DEVCMD queue state (commands + acks + sents + voids).
@@ -177,7 +269,7 @@ module.exports = async (req, res) => {
       "Delay=10",
       "TransTimes=00:00;23:59",
       "TransInterval=1",
-      "TransFlag=TransData AttLog",
+      "TransFlag=TransData AttLog UserInfo",
       "TimeZone=1",
       "Realtime=1",
       "Encrypt=None",
@@ -199,7 +291,11 @@ module.exports = async (req, res) => {
       return;
     }
     const table = u.searchParams.get("table") || "";
-    if (table === "ATTLOG" || isCdata) {
+    if (table === "USERINFO") {
+      await handleUserInfo(sn, text);
+    } else if (table === "OPERLOG") {
+      await handleOperLog(sn, text);
+    } else if (table === "ATTLOG" || isCdata) {
       const rows = [];
       for (const line of text.split(/\r?\n/)) {
         const parts = line.split("\t");
